@@ -20,7 +20,7 @@ mining and recovery. If fixed offers dry up, check `to-blue` eligibility or arra
 
 ## Requirements
 
-- Node.js >= 22.18 (runs TypeScript directly; CI uses Node 24). Run `npm ci` from the repository root.
+- Node.js >= 22.18 (runs TypeScript directly; CI uses Node 24). Enable Corepack (`corepack enable`) and run `yarn install --immutable` from the repository root.
 - For reads: an Ethereum mainnet RPC (defaults to a public endpoint) and an account address. Market discovery
   and fixed-rate offers also use the Morpho API. No hardware wallet is needed for reads.
 - For mainnet writes: ETH for gas, Foundry `cast` and a USB-connected Trezor (install Trezor udev rules on Linux).
@@ -220,12 +220,12 @@ or `BLUE_CONSOLIDATOR`.
 ## Rehearse on a mainnet fork first
 
 Fork tests start local Anvil at the current chain head and impersonate `FORK_ACCOUNT` (defaults to `ETH_FROM`).
-Export the account in your shell: only `npm run test:fork:blue` explicitly loads `.env` for the test runner.
+Export the account in your shell: only `yarn test:fork:blue` explicitly loads `.env` for the test runner.
 `FORK_URL` defaults to a public RPC, not `ETH_RPC_URL`. `MATURITY` defaults to `2026-12-25` and `ROLL_MATURITY`
 to `2027-03-26`. Override them to match your positions and available offers.
 
 ```sh
-npm run test:fork
+yarn test:fork
 node --test test/to-blue.fork.test.ts
 ```
 
@@ -279,14 +279,14 @@ wallet, so inspect its confirmation amount. The wstETH approval transaction goes
 Fork rehearsal without rolling (no Trezor, no mainnet writes):
 
 ```sh
-LOAN=wsteth MARKET="$MARKET" SKIP_ROLL=1 npm run test:fork
+LOAN=wsteth MARKET="$MARKET" SKIP_ROLL=1 yarn test:fork
 ```
 
 Rehearse a roll into a later market that uses the reviewed oracle on a fork before running it for real, and do it
 **before maturity**; post-maturity positions are liquidatable:
 
 ```sh
-LOAN=wsteth MATURITY=2026-12-25 ROLL_MATURITY=2027-01-29 npm run test:fork
+LOAN=wsteth MATURITY=2026-12-25 ROLL_MATURITY=2027-01-29 yarn test:fork
 ```
 
 ## consolidate (unaudited)
@@ -300,7 +300,7 @@ Build and rehearse before deployment (the same contract build steps apply to `co
 ```sh
 git submodule update --init --recursive
 (cd contracts && forge build && forge test -vv)
-npm run test:fork:consolidate
+yarn test:fork:consolidate
 ```
 
 After independent review, deploy once, set `CONSOLIDATOR` in `.env` (or pass `--consolidator`), then use
@@ -365,12 +365,12 @@ node src/cli.ts consolidate-to-blue --from-maturity 2026-12-25 --slippage 0.3
 
 ### Rehearse on a local fork
 
-This npm script requires a local `.env` file.
+This Yarn script requires a local `.env` file.
 
 ```sh
 git submodule update --init --recursive
 (cd contracts && forge build && forge test -vv)
-npm run test:fork:blue
+yarn test:fork:blue
 ```
 
 The Anvil rehearsal uses `FORK_ACCOUNT` or `ETH_FROM` and requires the matching `WSTETH_MIDNIGHT_ID` to check
@@ -431,11 +431,11 @@ These revocations require signatures but do not require active source loans. Rec
 GitHub Actions runs on pushes and pull requests with Node 24. Run the same offline checks locally:
 
 ```sh
-npm ci
-npm run lint
-npm run format:check
-npm run typecheck
-npm test
+yarn install --immutable
+yarn lint
+yarn format:check
+yarn typecheck
+yarn test
 ```
 
-Use `npm run format` to apply formatting. CI does not require wallet details, RPC credentials, Foundry, or a Trezor; mainnet-fork rehearsals remain manual.
+Use `yarn format` to apply formatting. CI does not require wallet details, RPC credentials, Foundry, or a Trezor; mainnet-fork rehearsals remain manual.

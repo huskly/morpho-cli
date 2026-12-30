@@ -1,13 +1,12 @@
 {
   "name": "morpho-fixed-borrow",
   "private": true,
+  "packageManager": "yarn@4.19.0",
   "type": "module",
   "engines": {
     "node": ">=22.18"
   },
-  "bin": {
-    "morpho-fixed-borrow": "src/cli.ts"
-  },
+  "bin": "src/cli.ts",
   "scripts": {
     "cli": "node src/cli.ts",
     "typecheck": "tsc --noEmit",
@@ -20,14 +19,14 @@
     "format:check": "prettier --check ."
   },
   "dependencies": {
-    "viem": "^2.58.10"
+    "viem": "^2.58.15"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/node": "^24.0.0",
-    "eslint": "^10.14.0",
-    "prettier": "^3.10.1",
-    "typescript": "^5.9.0",
-    "typescript-eslint": "^8.72.2"
+    "@types/node": "^24.19.5",
+    "eslint": "^10.17.0",
+    "prettier": "^3.10.3",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.79.0"
   }
 }
