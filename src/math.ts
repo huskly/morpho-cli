@@ -117,3 +117,10 @@ export function parseUnits(s: string, decimals: number): bigint {
     throw new Error(`bad amount: ${s}`);
   return BigInt(int + frac.padEnd(decimals, "0"));
 }
+
+// A retry can find the same collateral on Blue or already withdrawn to the wallet.
+export function cleanupCollateral(blue: bigint, wallet: bigint, keep = wallet) {
+  if (keep < 0n || keep > wallet)
+    throw new Error("Invalid --keep-wallet amount; check wallet balance");
+  return blue + wallet - keep;
+}

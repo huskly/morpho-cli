@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { encodeAbiParameters } from "viem";
 import { decodeSource } from "../src/blue-sources.ts";
 import {
+  cleanupCollateral,
   formatUnits,
   parseUnits,
   priceToApr,
@@ -439,4 +440,15 @@ test("advise: alerts when nothing can take the whole debt or the loan matured", 
       .action,
     "alert",
   );
+});
+
+test("cleanup preserves wallet collateral across withdrawal and retries", () => {
+  const wallet = 500n;
+  const dust = 7n;
+  assert.equal(cleanupCollateral(dust, wallet), dust);
+  assert.equal(cleanupCollateral(dust, wallet, wallet), dust);
+  assert.equal(cleanupCollateral(0n, wallet + dust, wallet), dust);
+  assert.equal(cleanupCollateral(0n, wallet, wallet), 0n);
+  assert.equal(cleanupCollateral(0n, dust, 0n), dust);
+  assert.throws(() => cleanupCollateral(dust, wallet - 1n, wallet));
 });

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { formatUnits } from "viem";
 import { blueAbi, erc20Abi, midnightAbi } from "../src/abi.ts";
 import {
   CALLBACK,
@@ -44,19 +45,40 @@ for (const [key, loan] of Object.entries(LOANS).filter(
       )
     ).filter((c) => isoDate(c.market.maturity) === MATURITY);
 
-    await cli(
-      "migrate",
-      "--loan",
-      key,
-      "--maturity",
-      MATURITY,
-      "--max-rate",
-      "8",
+    const wallet = () =>
+      client.readContract({
+        address: before.marketParams.collateralToken,
+        abi: erc20Abi,
+        functionName: "balanceOf",
+        args: [USER],
+      });
+    const initial = await wallet();
+    const migrate = (...args: string[]) =>
+      cli(
+        "migrate",
+        "--loan",
+        key,
+        "--maturity",
+        MATURITY,
+        "--max-rate",
+        "8",
+        ...args,
+      );
+    const partial = await client.snapshot();
+    await migrate("--amount", formatUnits(before.debt / 2n, 6));
+    const remaining = await readBlue(client, loan.blueMarketId, USER);
+    assert.ok(
+      remaining.borrowShares > 0n &&
+        remaining.borrowShares < before.borrowShares,
     );
+    await client.revert({ id: partial });
+
+    const snapshot = await client.snapshot();
+    await migrate("--skip-cleanup");
     const mid = await readBlue(client, loan.blueMarketId, USER);
     const pos = await readMidnightPosition(client, target, USER);
     assert.ok(
-      mid.debt < 10n * 10n ** 6n,
+      mid.debt > 0n && mid.debt < 10n * 10n ** 6n,
       `Blue dust debt too large: ${mid.debt}`,
     );
     assert.ok(
@@ -66,7 +88,15 @@ for (const [key, loan] of Object.entries(LOANS).filter(
     assert.ok(pos.collateral > 0n && pos.collateral <= before.collateral);
 
     await fundUsdc(100n * 10n ** 6n);
-    await cli("cleanup", "--loan", key, "--maturity", MATURITY);
+    await cli(
+      "cleanup",
+      "--loan",
+      key,
+      "--maturity",
+      MATURITY,
+      "--keep-wallet",
+      formatUnits(initial, loan.decimals),
+    );
     const done = await readBlue(client, loan.blueMarketId, USER);
     const final = await readMidnightPosition(client, target, USER);
     assert.equal(done.borrowShares, 0n);
@@ -77,6 +107,18 @@ for (const [key, loan] of Object.entries(LOANS).filter(
       "all collateral should end up on Midnight",
     );
     assert.equal(final.debt, pos.debt);
+    assert.equal(await wallet(), initial);
+
+    await client.revert({ id: snapshot });
+    await fundUsdc(100n * 10n ** 6n);
+    await migrate();
+    const closed = await readBlue(client, loan.blueMarketId, USER);
+    assert.equal(closed.borrowShares, 0n);
+    assert.equal(closed.collateral, 0n);
+    assert.equal(await wallet(), initial);
+    const automatic = await readMidnightPosition(client, target, USER);
+    assert.equal(automatic.collateral, final.collateral);
+    assert.ok(automatic.debt > 0n);
     const healthy = await client.readContract({
       address: MIDNIGHT,
       abi: midnightAbi,

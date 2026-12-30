@@ -6,7 +6,7 @@ Supported collateral: WBTC, cbBTC and [wstETH](#wsteth-reviewed-midnight-oracle)
 | Goal                                                           | Command                                                             |
 | -------------------------------------------------------------- | ------------------------------------------------------------------- |
 | Inspect positions, fixed rates or roll timing                  | `status`, `quote`, [`advise`](#advise)                              |
-| Move from Blue to Midnight                                     | [`migrate`](#migrate), then [`cleanup`](#cleanup)                   |
+| Move from Blue to Midnight                                     | [`migrate`](#migrate) (includes cleanup)                            |
 | Stay on Midnight at a later maturity                           | [`roll`](#roll)                                                     |
 | Pay down Midnight debt with wallet USDC                        | [`repay`](#repay)                                                   |
 | Return one Midnight loan to Blue without a lender offer        | [`to-blue`](#midnight-to-blue)                                      |
@@ -68,7 +68,6 @@ can send real transactions **without** that flag. [Rehearse on a fork first](#re
 
 ```sh
 node src/cli.ts migrate --loan wbtc --maturity 2026-12-25 --max-rate 4.5
-node src/cli.ts cleanup --loan wbtc --maturity 2026-12-25
 node src/cli.ts roll --loan wbtc --from-maturity 2026-12-25 --maturity 2027-03-26 --max-rate 6
 node src/cli.ts repay --loan wsteth --maturity 2026-12-25 --amount 100
 ```
@@ -113,16 +112,27 @@ Authorizations and any later cleanup are separate transactions; they do not reve
 
 ### migrate
 
-Moves the Blue loan into the chosen maturity. Sends up to three transactions: authorize the migration callback on
+Moves the Blue loan into the chosen maturity. Before cleanup, sends up to three transactions: authorize the migration callback on
 Blue, authorize it on Midnight, then `take()`. It re-quotes right before `take()` and aborts if the rate is above
 `--max-rate`. By default it migrates the Blue debt minus a `--buffer` of 1 USDC: the callback reverts if it would
 repay more than the debt, and Blue debt grows every block. `--amount` migrates only part of the debt.
+
+After a full migration, the CLI uses the same market to finish cleanup automatically. It repays the Blue
+remainder from wallet USDC and supplies only the remaining Blue collateral, leaving existing wallet collateral
+alone. Keep USDC for the buffer plus interest and ETH for gas. Cleanup can require up to five additional
+transactions, each simulated and confirmed separately. Canceling cleanup does not undo the migration.
+
+`--skip-cleanup` stops after the take. `--amount` always skips cleanup, even with `--yes`.
+If automatic cleanup stops, **do not repeat the migration**. Check balances and use the printed `cleanup`
+command with the same account and network. It pins the market and uses `--keep-wallet AMOUNT` to leave the
+pre-migration token balance in your wallet. Review the amount if the wallet balance changed independently.
 
 ### cleanup
 
 Finishes a migration. Repays **all remaining Blue debt** from your wallet's USDC, withdraws the collateral and supplies it to
 Midnight. Keep enough USDC for the remainder plus accrued interest. The CLI requests token approvals only if
-needed. It also supplies **all matching collateral already in your wallet**. Check the amount before confirming,
+needed. Standalone cleanup supplies **all matching collateral already in your wallet** unless you specify
+`--keep-wallet` in collateral token units. Check the amount before confirming,
 including when retrying an interrupted cleanup.
 
 After a partial `migrate --amount`, run `migrate` again without `--amount` before `cleanup`: `cleanup` would
@@ -266,14 +276,12 @@ The migration plan shows both raw oracle prices and their percentage difference.
 MARKET=0x20db6336fa557dab4d29e3d6c3eaca63d99911b8d9106c4642c165b054ce4f03
 node src/cli.ts quote --loan wsteth --market "$MARKET"
 node src/cli.ts migrate --loan wsteth --market "$MARKET" --maturity 2026-12-25 --max-rate 4.77
-node src/cli.ts cleanup --loan wsteth --market "$MARKET" --maturity 2026-12-25
 node src/cli.ts status --loan wsteth --market "$MARKET"
 node src/cli.ts revoke
 ```
 
 4.77 is an example maximum APR, not a guaranteed quote; 4.7608 rounds to 4.76 but exceeds an exact 4.76 cap.
-Keep ETH for gas and enough USDC for cleanup. Cleanup also supplies any wstETH already in the
-wallet, so inspect its confirmation amount. The wstETH approval transaction goes to
+Keep ETH for gas and enough USDC for cleanup. The wstETH approval transaction goes to
 `0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0`.
 
 Fork rehearsal without rolling (no Trezor, no mainnet writes):

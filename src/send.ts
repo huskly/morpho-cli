@@ -197,7 +197,7 @@ export async function send(
     checkDeadline(deadline, (await client.getBlock()).timestamp);
   if (sender.signer.kind === "trezor")
     console.log(
-      "Confirm the transaction on the Trezor. Check that 'to' matches the address above.",
+      `Trezor: ${label}\nVerify destination: ${to ?? "(contract creation)"}. Reject unexpected addresses or amounts.`,
     );
   const out = await run("cast", [
     "send",

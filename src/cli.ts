@@ -34,6 +34,7 @@ import {
   verifyConsolidator,
 } from "./consolidator.ts";
 import {
+  cleanupCollateral,
   formatUnits,
   maxDebt,
   parseUnits,
@@ -57,7 +58,13 @@ import {
   type RateWindow,
   type TakeableOffer,
 } from "./morpho.ts";
-import { checkSigner, confirm, send, type Sender } from "./send.ts";
+import {
+  checkSigner,
+  confirm,
+  readAfterSend,
+  send,
+  type Sender,
+} from "./send.ts";
 
 import { permissions, revokeRoller, toBlue } from "./to-blue.ts";
 import { deployBlue } from "./blue-deployment.ts";
@@ -73,10 +80,10 @@ Commands:
   revoke-roller                Remove both BlueFallbackRolling authorizations
   status                       Blue loans, Midnight positions and callback authorizations
   quote    --loan L            Fixed borrow rates for every maturity mirroring the Blue market
-  migrate  --loan L --maturity YYYY-MM-DD --max-rate PCT [--amount USDC] [--buffer USDC]
-                               Move the Blue loan into the fixed-rate market in one take()
-  cleanup  --loan L --maturity YYYY-MM-DD
-                               Repay leftover Blue debt from your USDC and move leftover collateral
+  migrate  --loan L --maturity YYYY-MM-DD --max-rate PCT [--amount USDC] [--buffer USDC] [--skip-cleanup]
+                               Move to fixed, then clean up Blue unless --amount or --skip-cleanup
+  cleanup  --loan L --maturity YYYY-MM-DD [--keep-wallet AMOUNT]
+                               Repay Blue and move collateral, leaving AMOUNT of the wallet token (default 0)
   roll     --loan L --from-maturity YYYY-MM-DD --maturity YYYY-MM-DD --max-rate PCT [--amount USDC]
                                Roll the Midnight loan into a later maturity in one take()
   repay    --loan L --maturity YYYY-MM-DD --amount USDC
@@ -117,6 +124,8 @@ const { positionals, values: opts } = parseArgs({
     "from-maturity": { type: "string" },
     "max-rate": { type: "string" },
     amount: { type: "string" },
+    "skip-cleanup": { type: "boolean" },
+    "keep-wallet": { type: "string" },
     buffer: { type: "string", default: "1" },
     ref: { type: "string", default: "7d" },
     merge: { type: "string" },
@@ -357,9 +366,10 @@ async function planMigration(
     throw new Error(`no ${loan.symbol}/USDC debt on Blue`);
   const buffer = parseUnits(opts.buffer!, USDC_DECIMALS);
   const maxTarget = blue.debt - buffer;
-  const target = opts.amount
-    ? parseUnits(opts.amount, USDC_DECIMALS)
-    : maxTarget;
+  const target =
+    opts.amount !== undefined
+      ? parseUnits(opts.amount, USDC_DECIMALS)
+      : maxTarget;
   if (target <= 0n || target > maxTarget) {
     throw new Error(
       `--amount must be between 0 and ${usd(maxTarget)} (Blue debt minus --buffer)`,
@@ -423,7 +433,7 @@ Migration plan (${loan.symbol}/USDC)
   Oracle difference:  ${((Number(p.price) / Number(p.bluePrice) - 1) * 100).toFixed(3)}%${p.params.oracle.toLowerCase() !== p.blue.marketParams.oracle.toLowerCase() ? " (DIFFERENT ORACLE: USDC assumed $1; feed freshness not checked by oracle)" : ""}
   Callback fee:       0
   Midnight after:     debt ${usd(newDebt)}, collateral ${formatUnits(newColl, loan.decimals, 8)}, HF ${healthFactor(newColl, p.price, p.params.lltv, newDebt)}
-  Left on Blue:       ~${usd(leftDebt)} USDC debt + interest, ${formatUnits(leftColl, loan.decimals, 8)} ${loan.symbol} (run "cleanup" after)
+  Left on Blue:       ~${usd(leftDebt)} USDC debt + interest, ${formatUnits(leftColl, loan.decimals, 8)} ${loan.symbol}
 `);
 }
 
@@ -519,6 +529,12 @@ async function migrate(client: PublicClient, sender: Sender) {
   const blue = await readBlue(client, loan.blueMarketId, user);
   const c = await mirrorForMaturity(blue.marketParams, required("maturity"));
   printPlan(loan, c, await planMigration(client, user, loan, c));
+  const autoCleanup = opts.amount === undefined && !opts["skip-cleanup"];
+  console.log(
+    autoCleanup
+      ? "After the take: repay remaining Blue debt from wallet USDC and supply only the remaining Blue collateral to Midnight."
+      : "Stopping after the take. Remaining debt and collateral stay on Blue.",
+  );
   await confirm(sender, "Proceed with this migration?");
   await checkSigner(sender);
 
@@ -551,6 +567,9 @@ async function migrate(client: PublicClient, sender: Sender) {
   }
 
   // Re-quote right before the take: offers and the Blue debt may have moved while authorizations were confirmed.
+  const reserve = autoCleanup
+    ? await walletBalance(client, blue.marketParams.collateralToken, user)
+    : 0n;
   const fresh = await planMigration(client, user, loan, c);
   console.log(
     `\nFresh quote: ${pct(fresh.apr)} APR, borrow ${usd(fresh.proceeds)} USDC, owe ${usd(fresh.units)} USDC at ${isoDate(c.market.maturity)}`,
@@ -569,6 +588,24 @@ async function migrate(client: PublicClient, sender: Sender) {
     ),
   );
 
+  if (autoCleanup) {
+    const keep = formatUnits(reserve, loan.decimals, loan.decimals).replaceAll(
+      ",",
+      "",
+    );
+    const resume = `node src/cli.ts cleanup --loan ${loan.symbol.toLowerCase()} --maturity ${isoDate(c.market.maturity)} --market ${c.id} --keep-wallet ${keep}`;
+    console.log(
+      `Migration confirmed. If interrupted, resume with the same wallet and network:\n${resume}`,
+    );
+    try {
+      await cleanup(client, sender, c);
+    } catch (err) {
+      console.error(
+        `Cleanup interrupted. Check balances before resuming:\n${resume}`,
+      );
+      throw err;
+    }
+  }
   console.log("\nDone. Current state:");
   await status(client, user);
 }
@@ -578,6 +615,7 @@ async function ensureAllowance(
   sender: Sender,
   token: Address,
   symbol: string,
+  decimals: number,
   spender: Address,
   amount: bigint,
 ) {
@@ -591,7 +629,7 @@ async function ensureAllowance(
   await send(
     client,
     sender,
-    `Approve ${symbol} for ${spender}`,
+    `Approve ${formatUnits(amount, decimals, decimals)} ${symbol} (token ${token}) for spender ${spender === MIDNIGHT ? "Morpho Midnight" : "Morpho Blue"} ${spender}`,
     token,
     encodeFunctionData({
       abi: erc20Abi,
@@ -601,37 +639,51 @@ async function ensureAllowance(
   );
 }
 
-async function cleanup(client: PublicClient, sender: Sender) {
-  const user = sender.from;
-  const loan = loanArg();
-  const blue = await readBlue(client, loan.blueMarketId, user);
-  const c = await mirrorForMaturity(blue.marketParams, required("maturity"));
-  const collateralToken = blue.marketParams.collateralToken;
-  // Collateral already in the wallet (e.g. withdrawn by an interrupted cleanup) is moved to Midnight as well.
-  const walletCollateral = await client.readContract({
-    address: collateralToken,
+function walletBalance(client: PublicClient, token: Address, user: Address) {
+  return client.readContract({
+    address: token,
     abi: erc20Abi,
     functionName: "balanceOf",
     args: [user],
   });
+}
+
+async function cleanup(
+  client: PublicClient,
+  sender: Sender,
+  migrated?: Candidate,
+) {
+  const user = sender.from;
+  const loan = loanArg();
+  // Never size the repayment from an RPC node still showing the pre-take debt.
+  const blue = migrated
+    ? await readAfterSend((block) =>
+        readBlue(client, loan.blueMarketId, user, block),
+      )
+    : await readBlue(client, loan.blueMarketId, user);
+  const c =
+    migrated ??
+    (await mirrorForMaturity(blue.marketParams, required("maturity")));
+  const collateralToken = blue.marketParams.collateralToken;
+  const wallet = await walletBalance(client, collateralToken, user);
+  const reserve = opts["keep-wallet"] ?? "0";
+  if (!/^\d+(?:\.\d+)?$/.test(reserve))
+    throw new Error("Invalid --keep-wallet amount");
+  const keep = migrated ? wallet : parseUnits(reserve, loan.decimals);
+  const toSupply = cleanupCollateral(blue.collateral, wallet, keep);
+  const fmt = (amount: bigint) =>
+    `${formatUnits(amount, loan.decimals, loan.decimals)} ${loan.symbol}`;
   console.log(
-    `Left on Blue: ${usd(blue.debt)} USDC debt, ${formatUnits(blue.collateral, loan.decimals, 8)} ${loan.symbol}`,
+    `Left on Blue: ${usd(blue.debt)} USDC debt, ${fmt(blue.collateral)}`,
   );
-  console.log(
-    `In wallet:    ${formatUnits(walletCollateral, loan.decimals, 8)} ${loan.symbol}`,
-  );
-  if (
-    blue.borrowShares === 0n &&
-    blue.collateral === 0n &&
-    walletCollateral === 0n
-  )
+  console.log(`In wallet: ${fmt(wallet)}; keeping ${fmt(keep)}`);
+  if (blue.borrowShares === 0n && toSupply === 0n)
     return console.log("Nothing to clean up.");
-  const toSupply = blue.collateral + walletCollateral;
   await confirm(
     sender,
-    `Repay the Blue remainder from your wallet and supply ${formatUnits(toSupply, loan.decimals, 8)} ${loan.symbol} to the ${isoDate(c.market.maturity)} market?`,
+    `Repay any Blue remainder from your wallet and supply ${fmt(toSupply)} to the ${isoDate(c.market.maturity)} market (${c.id})?`,
   );
-  await checkSigner(sender);
+  if (!migrated) await checkSigner(sender);
 
   if (blue.borrowShares > 0n) {
     // Repaying by shares closes the position exactly; allow for interest accrued since the last stored totals.
@@ -646,11 +698,19 @@ async function cleanup(client: PublicClient, sender: Sender) {
       throw new Error(
         `need ~${usd(budget)} USDC in the wallet to repay the Blue remainder, have ${usd(balance)}`,
       );
-    await ensureAllowance(client, sender, USDC, "USDC", MORPHO_BLUE, budget);
+    await ensureAllowance(
+      client,
+      sender,
+      USDC,
+      "USDC",
+      USDC_DECIMALS,
+      MORPHO_BLUE,
+      budget,
+    );
     await send(
       client,
       sender,
-      "Repay remaining Blue debt",
+      "Repay remaining debt on Morpho Blue",
       MORPHO_BLUE,
       encodeFunctionData({
         abi: blueAbi,
@@ -663,7 +723,7 @@ async function cleanup(client: PublicClient, sender: Sender) {
     await send(
       client,
       sender,
-      "Withdraw remaining Blue collateral",
+      `Withdraw remaining Morpho Blue collateral to ${user}`,
       MORPHO_BLUE,
       encodeFunctionData({
         abi: blueAbi,
@@ -678,13 +738,14 @@ async function cleanup(client: PublicClient, sender: Sender) {
       sender,
       collateralToken,
       loan.symbol,
+      loan.decimals,
       MIDNIGHT,
       toSupply,
     );
     await send(
       client,
       sender,
-      "Supply collateral to Midnight",
+      `Supply ${fmt(toSupply)} to Morpho Midnight for ${user}`,
       MIDNIGHT,
       encodeFunctionData({
         abi: midnightAbi,
@@ -693,8 +754,6 @@ async function cleanup(client: PublicClient, sender: Sender) {
       }),
     );
   }
-  console.log("\nDone. Current state:");
-  await status(client, user);
 }
 
 // Midnight's debt is the amount owed at maturity (interest included) and repay retires it 1:1 in the loan token,
@@ -757,7 +816,15 @@ async function repay(client: PublicClient, sender: Sender) {
     `Repay ${usd(amount)} USDC of the ${isoDate(c.market.maturity)} ${loan.symbol}/USDC loan?`,
   );
   await checkSigner(sender);
-  await ensureAllowance(client, sender, USDC, "USDC", MIDNIGHT, amount);
+  await ensureAllowance(
+    client,
+    sender,
+    USDC,
+    "USDC",
+    USDC_DECIMALS,
+    MIDNIGHT,
+    amount,
+  );
   await send(
     client,
     sender,
@@ -1377,6 +1444,8 @@ async function revoke(client: PublicClient, sender: Sender) {
 async function main() {
   const command = positionals[0];
   if (opts.help || !command) return console.log(USAGE);
+  if (opts["keep-wallet"] !== undefined && command !== "cleanup")
+    throw new Error("--keep-wallet is only valid for cleanup");
   const envPath = new URL("../.env", import.meta.url);
   if (existsSync(envPath)) process.loadEnvFile(envPath);
   const from = opts.from || process.env.ETH_FROM;
@@ -1473,7 +1542,8 @@ async function main() {
     case "migrate":
       return migrate(client, sender);
     case "cleanup":
-      return cleanup(client, sender);
+      await cleanup(client, sender);
+      return status(client, sender.from);
     case "roll":
       return roll(client, sender);
     case "repay":
